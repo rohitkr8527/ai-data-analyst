@@ -1,133 +1,96 @@
-"""OpenAI model selection and structured Responses API adapter."""
-from __future__ import annotations
-from dataclasses import dataclass
-from enum import Enum
+"""OpenAI Chat Completions client for typed, role-scoped tool calls."""
 import json
-import logging
+import math
 import time
-from typing import Any, Type, TypeVar
-import openai
-from openai import OpenAI
+
+import httpx
 from pydantic import BaseModel
-from app.config import settings
-from app.exceptions import ProviderAuthError, ProviderError, ProviderRateLimitError
-from app.services.telemetry import estimate_cost_usd, trace_span
 
-logger = logging.getLogger(__name__)
-T = TypeVar("T", bound=BaseModel)
+from app.config import OPENAI_URL
+from app.exceptions import AppError
 
-
-class TaskType(str, Enum):
-    SQL_GENERATION = "sql_generation"
-    SQL_RESEARCH = "sql_research"
-    INVESTIGATION_PLANNING = "investigation_planning"
-    ROOT_CAUSE_ANALYSIS = "root_cause_analysis"
-    PYTHON_RESEARCH = "python_research"
-    HYPOTHESIS_GENERATION = "hypothesis_generation"
-    EVIDENCE_REVIEW = "evidence_review"
-    PYTHON_TOOL_SELECTION = "python_tool_selection"
-    INSIGHT_GENERATION = "insight_generation"
-    REPORT_WRITING = "report_writing"
-    SCHEMA_INTERPRETATION = "schema_interpretation"
+MAX_RETRY_WAIT = 40
 
 
-@dataclass(frozen=True)
-class TaskProfile:
-    model: str
-    reasoning_effort: str
+class OpenAIModel:
+    def __init__(self, client: httpx.Client, key: str, model: str):
+        self.client = client
+        self.key = key
+        self.model = model
 
-
-@dataclass
-class ModelUsage:
-    task_type: str
-    model: str
-    reasoning_effort: str
-    duration_ms: int
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cost_usd: float = 0.0
-
-
-_TASK_CONFIG: dict[TaskType, tuple[str, str]] = {
-    TaskType.SQL_GENERATION: ("openai_sql_model", "low"),
-    TaskType.SQL_RESEARCH: ("openai_sql_research_model", "medium"),
-    TaskType.INVESTIGATION_PLANNING: ("openai_planner_model", "medium"),
-    TaskType.ROOT_CAUSE_ANALYSIS: ("openai_rca_model", "high"),
-    TaskType.PYTHON_RESEARCH: ("openai_python_model", "medium"),
-    TaskType.HYPOTHESIS_GENERATION: ("openai_hypothesis_model", "medium"),
-    TaskType.EVIDENCE_REVIEW: ("openai_review_model", "medium"),
-    TaskType.PYTHON_TOOL_SELECTION: ("openai_tool_selection_model", "low"),
-    TaskType.INSIGHT_GENERATION: ("openai_insight_model", "medium"),
-    TaskType.REPORT_WRITING: ("openai_report_model", "low"),
-    TaskType.SCHEMA_INTERPRETATION: ("openai_schema_model", "low"),
-}
-
-
-class ModelSelector:
-    def __init__(self, api_key: str | None = None):
-        self.api_key = api_key or settings.openai_api_key
-        if not self.api_key:
-            raise ProviderAuthError("CONFIG_OPENAI_MISSING: OPENAI_API_KEY is required.")
-        self.client = OpenAI(api_key=self.api_key, timeout=settings.openai_timeout_seconds, max_retries=0)
-
-    def get_profile(self, task_type: TaskType) -> TaskProfile:
-        if task_type not in _TASK_CONFIG:
-            raise ValueError(f"Unknown task type: {task_type}")
-        attr, effort = _TASK_CONFIG[task_type]
-        return TaskProfile(model=getattr(settings, attr), reasoning_effort=effort)
-
-    def parse_structured(
-        self,
-        task_type: TaskType,
-        response_model: Type[T],
-        system_instructions: str,
-        input_payload: Any,
-        custom_effort: str | None = None,
-    ) -> tuple[T, ModelUsage]:
-        profile = self.get_profile(task_type)
-        effort = custom_effort or profile.reasoning_effort
-        input_text = json.dumps(input_payload, default=str) if isinstance(input_payload, (dict, list)) else str(input_payload)
-
-        last_error = None
-        for attempt in range(2):
-            start_time = time.monotonic()
-            attempt_effort = "low" if (attempt > 0 and effort in ("medium", "high")) else effort
-            try:
-                with trace_span(f"openai.{task_type.value}", attributes={"model": profile.model, "effort": attempt_effort}):
-                    response = self.client.responses.parse(
-                        model=profile.model,
-                        instructions=system_instructions,
-                        input=input_text,
-                        text_format=response_model,
-                        reasoning={"effort": attempt_effort},
-                    )
-                duration_ms = round((time.monotonic() - start_time) * 1000)
-                if response.output_parsed is None:
-                    raise ProviderError(f"Model {profile.model} returned empty output for {task_type.value}.", code="MODEL_OUTPUT_INVALID")
-
-                usage_obj = getattr(response, "usage", None)
-                in_tok = getattr(usage_obj, "input_tokens", 0) if usage_obj else 0
-                out_tok = getattr(usage_obj, "output_tokens", 0) if usage_obj else 0
-
-                return response.output_parsed, ModelUsage(
-                    task_type=task_type.value,
-                    model=profile.model,
-                    reasoning_effort=attempt_effort,
-                    duration_ms=duration_ms,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cost_usd=estimate_cost_usd(profile.model, in_tok, out_tok),
+    def decide(self, instructions: str, context: dict, actions: dict[str, type[BaseModel]],
+               timeout: float) -> tuple[BaseModel, int]:
+        messages = [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": json.dumps(context, ensure_ascii=False, separators=(",", ":"))},
+        ]
+        tools = [
+            {"type": "function", "function": {
+                "name": name, "description": schema.__doc__, "parameters": schema.model_json_schema(),
+            }}
+            for name, schema in actions.items()
+        ]
+        parameters: dict = {"tools": tools, "tool_choice": "required", "parallel_tool_calls": False}
+        if self.model.startswith("gpt-6"):
+            parameters["reasoning_effort"] = "none"
+        completion_budget = 2048
+        deadline = time.monotonic() + timeout
+        try:
+            for attempt in range(2):
+                response = self.client.post(
+                    OPENAI_URL,
+                    headers={"Authorization": f"Bearer {self.key}"},
+                    json={
+                        "model": self.model, "messages": messages, **parameters,
+                        "max_completion_tokens": completion_budget,
+                    },
+                    timeout=min(max(deadline - time.monotonic(), 0.01), 20),
                 )
-            except openai.AuthenticationError as exc:
-                raise ProviderAuthError("PROVIDER_AUTH_FAILED: Authentication failed for OpenAI. Verify OPENAI_API_KEY.") from exc
-            except openai.RateLimitError as exc:
-                raise ProviderRateLimitError("PROVIDER_RATE_LIMITED: The AI provider rate limit was reached.") from exc
-            except (openai.APIConnectionError, openai.APITimeoutError) as exc:
-                last_error = exc
-                time.sleep(1.0)
-            except (ProviderAuthError, ProviderRateLimitError, ProviderError):
-                raise
-            except Exception as exc:
-                raise ProviderError(f"OpenAI model call failed ({type(exc).__name__}): {exc}", code="PROVIDER_CALL_FAILED") from exc
+                if response.status_code == 400 and attempt == 0 and deadline - time.monotonic() > 1:
+                    if self._error_code(response) in ("tool_use_failed", "json_validate_failed"):
+                        completion_budget = max(completion_budget, 2048)
+                        continue
+                if response.status_code == 503 and attempt == 0 and deadline - time.monotonic() > 3:
+                    time.sleep(2)
+                    continue
+                if response.status_code != 429:
+                    break
+                header = response.headers.get("retry-after", "").strip()
+                try:
+                    delay = math.ceil(float(header)) if header and len(header) < 10 else None
+                except ValueError:
+                    delay = None
+                if delay is not None and delay < 0:
+                    delay = None
+                if (attempt == 0 and delay is not None and delay <= MAX_RETRY_WAIT
+                        and delay + 1 < deadline - time.monotonic()):
+                    time.sleep(delay)
+                    continue
+                wait = f" Try again in {delay} seconds." if delay is not None else " Try again shortly."
+                raise AppError("OpenAI rate limit reached." + wait, 429)
+            if response.status_code in (401, 403):
+                raise AppError("OpenAI rejected the API key or model permissions. Check .env.")
+            if response.status_code in (400, 404):
+                code = self._error_code(response)
+                suffix = f" ({code})" if code else ""
+                raise AppError(f"OpenAI could not run this tool request{suffix}. Check the configured models.", 502)
+            response.raise_for_status()
+            body = response.json()
+            call = body["choices"][0]["message"]["tool_calls"][0]
+            function = call["function"]
+            action = actions[function["name"]].model_validate_json(function["arguments"])
+            tokens = int((body.get("usage") or {}).get("total_tokens") or 0)
+            return action, tokens
+        except httpx.TimeoutException as exc:
+            raise AppError("OpenAI timed out. Try again with a narrower question.", 504) from exc
+        except (httpx.HTTPError, ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
+            raise AppError("OpenAI returned an unavailable or invalid response. Try again.", 502) from exc
 
-        raise ProviderError(f"Transient network error connecting to OpenAI ({profile.model}): {last_error}", code="PROVIDER_NETWORK_ERROR")
+    @staticmethod
+    def _error_code(response: httpx.Response):
+        try:
+            body = response.json()
+            err = body.get("error") if isinstance(body, dict) else None
+            return err.get("code") if isinstance(err, dict) else None
+        except ValueError:
+            return None

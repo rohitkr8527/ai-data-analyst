@@ -1,131 +1,132 @@
-"""Pydantic API schemas and data contracts."""
-from typing import Any, Literal
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+
+Cell = str | int | float | bool | None
+
+
+class Turn(BaseModel):
+    question: str = Field(max_length=1000)
+    answer: str = Field(max_length=2500)
 
 
 class QuestionRequest(BaseModel):
     question: str = Field(min_length=2, max_length=1000)
-    session_id: str | None = None
-    run_id: str | None = None
-
-
-class QuestionIntent(BaseModel):
-    kind: str = "simple"
-    metric: str = "gross_revenue"
-    period: str | None = None
-    country: str | None = None
-    product_line: str | None = None
-    n: int = Field(default=10, ge=1, le=50)
-    is_followup: bool = False
-
-
-class PlanTask(BaseModel):
-    id: str
-    kind: str
-    purpose: str
-    dimension: str | None = None
-
-
-class AnalysisPlan(BaseModel):
-    tasks: list[PlanTask] = Field(max_length=10)
-    hypotheses: list[str] = Field(default_factory=list, max_length=8)
-    comparison_baseline_required: bool = True
-
-
-class SQLDraft(BaseModel):
-    sql: str
-    reason: str = ""
-
-
-class ReportNarrative(BaseModel):
-    executive_summary: str
-    key_findings_summary: list[str] = Field(default_factory=list, max_length=4)
-    recommended_actions: list[str] = Field(default_factory=list, max_length=4)
-    data_limitations: list[str] = Field(default_factory=list, max_length=4)
-    follow_up_questions: list[str] = Field(default_factory=list, max_length=4)
+    history: list[Turn] = Field(default_factory=list, max_length=3)
 
 
 class Evidence(BaseModel):
-    task_id: str
-    query_id: str
-    purpose: str
+    id: str
+    title: str
+    objective: str | None = None
+    sql: str | None = None
+    code: str | None = None
+    calculation: str | None = None
     columns: list[str]
-    rows: list[dict[str, Any]]
-    sql: str
-    duration_ms: int
-    dataset_id: str | None = None
+    rows: list[list[Cell]]
+    duration_ms: int = 0
+    sources: list[str] = Field(default_factory=list)
 
 
 class Finding(BaseModel):
-    title: str
-    detail: str
+    statement: str
+    evidence_id: str
     evidence_ids: list[str] = Field(default_factory=list)
-    status: Literal["verified", "inconclusive", "warning"] = "verified"
 
 
-class HypothesisItem(BaseModel):
-    id: str
-    description: str
-    dimension: str
-    hypothesis_type: str = "accounting_contribution"
-    status: Literal["verified", "inconclusive", "warning", "supported", "not_supported", "rejected", "revised"] = "verified"
-    measured_effect: float = 0.0
-    share_of_change: float | None = None
-    confidence: float = 0.8
-    evidence_query_ids: list[str] = Field(default_factory=list)
-    alternative_explanations: list[str] = Field(default_factory=list)
-    limitations: str = ""
+class Step(BaseModel):
+    agent: Literal["planner", "sql", "python", "reviewer"]
+    detail: str
+    evidence_id: str | None = None
 
 
-class ChartSpec(BaseModel):
-    title: str
-    kind: Literal["bar", "line", "waterfall", "pie", "grouped_bar"] = "bar"
-    labels: list[str]
-    values: list[float]
-    unit: str = "USD"
-    x_label: str = ""
-    y_label: str = ""
-    source_task_id: str = ""
-
-
-class ModelUsageItem(BaseModel):
-    agent_role: str
-    task_type: str
-    model: str
-    reasoning_effort: str
-    duration_ms: int
-    tokens: int = 0
-    cost_usd: float = 0.0
-
-
-class Report(BaseModel):
-    title: str
-    summary: str
-    status: Literal["complete", "partial", "clarification_required", "unsupported"] = "complete"
-    output_mode: str = "answer_with_visuals"
-    period: str = ""
-    comparison: str = ""
-    kpis: list[dict[str, Any]] = Field(default_factory=list)
+class AnalysisResponse(BaseModel):
+    status: Literal["complete", "partial", "clarification", "empty", "unsupported"] = "partial"
+    answer: str = ""
     findings: list[Finding] = Field(default_factory=list)
-    hypotheses: list[HypothesisItem] = Field(default_factory=list)
-    charts: list[ChartSpec] = Field(default_factory=list)
-    tables: list[dict[str, Any]] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=list)
-    recommendations: list[str] = Field(default_factory=list)
-    follow_up_questions: list[str] = Field(default_factory=list)
+    steps: list[Step] = Field(default_factory=list)
+    sandbox_runs: int = 0
     evidence: list[Evidence] = Field(default_factory=list)
-    python_analyses: list[dict[str, Any]] = Field(default_factory=list)
-    evidence_review: dict[str, Any] = Field(default_factory=dict)
-    task_graph: list[dict[str, Any]] = Field(default_factory=list)
-    business_report: dict[str, Any] | None = None
-    models_used: list[ModelUsageItem] = Field(default_factory=list)
-    trace: list[dict[str, Any]] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    sql_attempts: int = 0
+    model_calls: int = 0
+    model_tokens: int = 0
 
 
-class ChatResponse(BaseModel):
-    run_id: str
-    session_id: str
-    route: str
-    route_confidence: float = 1.0
-    route_probabilities: dict[str, float] = Field(default_factory=dict)
-    report: Report
+class RequestData(BaseModel):
+    """Delegate one analytical question to the SQL analyst."""
+
+    objective: str = Field(min_length=3, max_length=1000)
+    delivery: Literal["table", "investigate"]
+    evidence_ids: list[str] = Field(default_factory=list, max_length=6)
+
+
+class RequestAnalysis(BaseModel):
+    """Assign one calculation or hypothesis test using existing evidence IDs."""
+    objective: str = Field(min_length=3, max_length=1000)
+    datasets: list[str] = Field(min_length=1, max_length=6)
+
+
+class ComparePeriods(BaseModel):
+    """Compare the totals of an additive metric using explicit period labels and metric values."""
+
+    dataset: str
+    period_column: str
+    baseline: str
+    comparison: str
+    metric_column: str
+
+
+class DecomposeRevenue(ComparePeriods):
+    """Measure revenue volume, mix and price effects from one row per product and period with units and revenue."""
+
+    product_column: str
+    units_column: str
+
+
+class Unavailable(BaseModel):
+    """Explain which data or definition is missing for the assigned objective."""
+
+    reason: str = Field(min_length=3, max_length=400)
+
+
+class RunQuery(BaseModel):
+    """Retrieve the assigned evidence with one MySQL SELECT."""
+
+    title: str = Field(min_length=1, max_length=100)
+    sql: str = Field(min_length=1, max_length=8000)
+
+
+class RunPython(BaseModel):
+    """Compute a pandas result table in the sandbox."""
+    title: str = Field(min_length=1, max_length=100)
+    code: str = Field(min_length=1, max_length=10000)
+
+
+class DraftFinding(BaseModel):
+    statement: str = Field(min_length=3, max_length=1400)
+    evidence_ids: list[str] = Field(min_length=1, max_length=6)
+
+
+class SubmitAnswer(BaseModel):
+    """Submit an ordered draft of the answer for evidence review."""
+
+    findings: list[DraftFinding] = Field(min_length=1, max_length=5)
+
+
+class Review(BaseModel):
+    """Review the answer and identify supported paragraphs and any remaining gap."""
+
+    decision: Literal["accept", "accept_with_gap", "reject"]
+    supported: list[int] = Field(max_length=5, description="Zero-based indices of supported paragraphs.")
+    reason: str = Field(min_length=3, max_length=500)
+    next_check: str | None = Field(default=None, min_length=3, max_length=500,
+                                   description="One feasible check or correction, if it could materially improve the answer.")
+
+
+class Stop(BaseModel):
+    """Ask for clarification, state a missing input, or identify an unsupported question."""
+    status: Literal["clarification", "partial", "unsupported"]
+    reason: str = Field(min_length=3, max_length=500)

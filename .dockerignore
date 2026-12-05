@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.venv
+**/__pycache__
+**/.pytest_cache
+.ruff_cache
+.vscode
+**/node_modules
+frontend/dist
+evals/results
+docs
+.DS_Store
+Thumbs.db

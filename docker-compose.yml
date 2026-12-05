@@ -1,0 +1,24 @@
+# docker compose up --build   ->   http://localhost:8000
+# Reads DATABASE_URL and OPENAI_API_KEY from .env.
+# If MySQL runs on your host machine, use host.docker.internal instead of 127.0.0.1 in DATABASE_URL.
+services:
+  # Builds the sandbox image the API launches for each calculation, then exits.
+  worker:
+    build: ./sandbox
+    image: analyst-worker:local
+    entrypoint: ["python", "-c", "pass"]
+
+  app:
+    build: .
+    depends_on:
+      worker:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    volumes:
+      # Lets the API start sibling sandbox containers. Fine for a local demo; see README for the trade-off.
+      - /var/run/docker.sock:/var/run/docker.sock
